@@ -7,6 +7,7 @@ kept here for reference and reuse, organized by topic.
 
 - `k8s/` - Kubernetes helpers (PVC migration, backups, image cleanup, Helm secrets)
 - `gitea/` - Gitea mirror and org management helpers
+- `github/` - GitHub repository helpers (`bootstrap-repo` applies the standard settings, CodeQL, ruleset, CI and Release Please)
 - `network/` - EdgeRouter / VPN configuration scripts (SOPS-encrypted)
 - `system/` - Node-level helpers (SSH, zram, motd, raspi config, temperature)
 - `misc/` - Anything else

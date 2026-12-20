@@ -1,0 +1,369 @@
+#!/usr/bin/env bash
+# Apply the standard GitHub settings, CodeQL, ruleset, labels, CI and Release Please files to a repository.
+set -euo pipefail
+[ "${BASH_VERSINFO[0]}" -ge 4 ] || { echo "error: bootstrap-repo needs bash 4 or newer" >&2; exit 1; }
+
+usage() {
+  cat <<'EOF'
+Usage: bootstrap-repo OWNER/REPO --lang go|python|none [options]
+
+Applies repository settings, security features, labels, CodeQL default setup,
+the protect-main ruleset, and the CI, Release Please and Renovate files.
+Without --apply the script only prints what it would change.
+
+Options:
+  --lang LANG               CI template: go, python, or none (required)
+  --docker                  Add docker-build.yml, a hadolint step, and the image publish job
+  --image NAME              Image name for Docker Hub and GHCR (default: repository name)
+  --python-version X.Y      Python version for the python template (default: 3.15)
+  --initial-version X.Y.Z   Version of the first release (default: 0.1.0)
+  --buy-me-a-coffee USER    Buy Me a Coffee account for .github/FUNDING.yml (default: shpaq)
+  --no-funding              Skip .github/FUNDING.yml and the Sponsor button
+  --label-color NAME=HEX    Override a label color, repeatable (major, minor, patch, dependencies)
+  --branch NAME             Branch for the bootstrap PR (default: feature/bootstrap-ci)
+  --codeql-timeout MINUTES  Wait limit for the first CodeQL run (default: 20)
+  --allow-initial-commit    Commit the files to the default branch when the repository has no commits
+  --apply                   Make the changes
+  -h, --help                Show this help
+EOF
+}
+
+die() { echo "error: $*" >&2; exit 1; }
+log() { printf '==> %s\n' "$*"; }
+note() { printf '    %s\n' "$*"; }
+
+script_dir() {
+  local src="${BASH_SOURCE[0]}" dir
+  while [ -L "$src" ]; do
+    dir="$(cd -P "$(dirname "$src")" && pwd)"
+    src="$(readlink "$src")"
+    case "$src" in /*) ;; *) src="$dir/$src" ;; esac
+  done
+  cd -P "$(dirname "$src")" && pwd
+}
+TEMPLATES="$(script_dir)/templates"
+
+REPO="" LANG_CI="" DOCKER=false IMAGE="" PYTHON_VERSION="3.15" INITIAL_VERSION="0.1.0" BMC_USER="shpaq"
+BRANCH="feature/bootstrap-ci" CODEQL_TIMEOUT=20 ALLOW_INITIAL=false APPLY=false
+COLOR_major=1a7f37 COLOR_minor=2da44e COLOR_patch=5fd089 COLOR_dependencies=0f5323
+
+while [ $# -gt 0 ]; do
+  case "$1" in
+    --lang) LANG_CI="${2:-}"; shift 2 ;;
+    --docker) DOCKER=true; shift ;;
+    --image) IMAGE="${2:-}"; shift 2 ;;
+    --python-version) PYTHON_VERSION="${2:-}"; shift 2 ;;
+    --initial-version) INITIAL_VERSION="${2:-}"; shift 2 ;;
+    --buy-me-a-coffee) BMC_USER="${2:-}"; shift 2 ;;
+    --no-funding) BMC_USER=""; shift ;;
+    --label-color)
+      name="${2%%=*}"; hex="${2#*=}"; hex="${hex#\#}"
+      case "$name" in major|minor|patch|dependencies) ;; *) die "unknown label '$name'" ;; esac
+      [[ "$hex" =~ ^[0-9a-fA-F]{6}$ ]] || die "label color must be 6 hex digits, got '$hex'"
+      eval "COLOR_$name=$hex"; shift 2 ;;
+    --branch) BRANCH="${2:-}"; shift 2 ;;
+    --codeql-timeout) CODEQL_TIMEOUT="${2:-}"; shift 2 ;;
+    --allow-initial-commit) ALLOW_INITIAL=true; shift ;;
+    --apply) APPLY=true; shift ;;
+    -h|--help) usage; exit 0 ;;
+    -*) die "unknown option '$1' (see --help)" ;;
+    *) [ -z "$REPO" ] || die "only one repository allowed"; REPO="$1"; shift ;;
+  esac
+done
+
+[[ "$REPO" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]] || { usage; die "OWNER/REPO is required"; }
+case "$LANG_CI" in go|python|none) ;; *) usage; die "--lang must be go, python, or none" ;; esac
+[[ "$CODEQL_TIMEOUT" =~ ^[0-9]+$ ]] || die "--codeql-timeout must be a number of minutes"
+[[ -z "$BMC_USER" || "$BMC_USER" =~ ^[A-Za-z0-9_-]+$ ]] || die "--buy-me-a-coffee must be an account name"
+[ -n "$IMAGE" ] || IMAGE="${REPO#*/}"
+for bin in gh jq git; do command -v "$bin" >/dev/null || die "$bin is not installed"; done
+gh auth status >/dev/null 2>&1 || die "gh is not authenticated, run 'gh auth login'"
+
+export GH_PAGER=cat
+DONE=() WARN=()
+done_() { DONE+=("$*"); }
+warn() { WARN+=("$*"); echo "warning: $*" >&2; }
+
+# Mutating API call. In dry-run mode it prints the request instead.
+api() {
+  local method="$1" path="$2" body="${3:-}"
+  if ! $APPLY; then
+    # stderr, because callers discard the response on stdout
+    note "[dry-run] gh api -X $method $path${body:+ $(jq -c . <<<"$body")}" >&2
+    return 0
+  fi
+  if [ -n "$body" ]; then
+    gh api -X "$method" "$path" --input - <<<"$body"
+  else
+    gh api -X "$method" "$path"
+  fi
+}
+
+# --- repository state --------------------------------------------------------
+log "Reading $REPO"
+REPO_JSON="$(gh api "repos/$REPO")" || die "cannot read $REPO"
+DEFAULT_BRANCH="$(jq -r .default_branch <<<"$REPO_JSON")"
+EMPTY=false
+gh api "repos/$REPO/commits?per_page=1" >/dev/null 2>&1 || EMPTY=true
+note "default branch: $DEFAULT_BRANCH, empty: $EMPTY, mode: $($APPLY && echo apply || echo dry-run)"
+if $EMPTY && ! $ALLOW_INITIAL; then
+  die "$REPO has no commits; rerun with --allow-initial-commit to commit the files to $DEFAULT_BRANCH"
+fi
+
+# --- settings and security ---------------------------------------------------
+log "Repository settings"
+api PATCH "repos/$REPO" "$(jq -n '{
+  has_issues: true,
+  allow_squash_merge: true, allow_rebase_merge: true, allow_merge_commit: false,
+  squash_merge_commit_title: "PR_TITLE", squash_merge_commit_message: "BLANK",
+  delete_branch_on_merge: true, allow_update_branch: true,
+  web_commit_signoff_required: true
+}')" >/dev/null || die "cannot update the repository settings"
+# Release Please opens its release PR with GITHUB_TOKEN, which needs this setting.
+api PUT "repos/$REPO/actions/permissions/workflow" '{"default_workflow_permissions":"read","can_approve_pull_request_reviews":true}' >/dev/null \
+  || die "cannot update the GitHub Actions workflow permissions"
+done_ "settings: issues, squash/rebase merge, branch cleanup, update-branch button, web commit sign-off, read-only GITHUB_TOKEN that may open PRs"
+
+# Private repositories on the Free plan lack some of these features, so a failure is a warning.
+log "Security features"
+try() {
+  local ok="$1" fail="$2"; shift 2
+  if "$@" >/dev/null; then done_ "$ok"; else warn "$fail"; fi
+}
+try "secret scanning with push protection" "secret scanning with push protection is not available for $REPO" \
+  api PATCH "repos/$REPO" '{"security_and_analysis":{"secret_scanning":{"status":"enabled"},"secret_scanning_push_protection":{"status":"enabled"}}}'
+try "Dependabot alerts" "cannot enable Dependabot alerts" api PUT "repos/$REPO/vulnerability-alerts"
+try "Dependabot security updates" "cannot enable Dependabot security updates" api PUT "repos/$REPO/automated-security-fixes"
+try "private vulnerability reporting" "private vulnerability reporting is not available for $REPO" \
+  api PUT "repos/$REPO/private-vulnerability-reporting"
+
+log "Labels"
+label() {
+  local name="$1" desc="$2" color
+  eval "color=\$COLOR_$name"
+  if $APPLY; then
+    gh label create "$name" -R "$REPO" --color "$color" --description "$desc" --force >/dev/null
+  else
+    note "[dry-run] gh label create $name --color $color --force"
+  fi
+}
+label major "Label for major automatic release"
+label minor "Label for minor automatic release"
+label patch "Label for patch automatic release"
+label dependencies "Pull requests that update a dependency file"
+done_ "labels: major ($COLOR_major), minor ($COLOR_minor), patch ($COLOR_patch), dependencies ($COLOR_dependencies)"
+
+if [ -n "$BMC_USER" ]; then
+  # The REST API has no field for the Sponsor button, GraphQL does.
+  log "Sponsor button"
+  if $APPLY; then
+    # shellcheck disable=SC2016 # $id is a GraphQL variable
+    try "Sponsor button (buymeacoffee.com/$BMC_USER after .github/FUNDING.yml reaches $DEFAULT_BRANCH)" "cannot enable the Sponsor button" \
+      gh api graphql -f id="$(jq -r .node_id <<<"$REPO_JSON")" \
+        -f query='mutation($id: ID!) { updateRepository(input: {repositoryId: $id, hasSponsorshipsEnabled: true}) { repository { hasSponsorshipsEnabled } } }'
+  else
+    note "[dry-run] enable hasSponsorshipsEnabled through GraphQL"
+  fi
+fi
+
+# --- files ---------------------------------------------------------------------
+WORK="$(mktemp -d "/tmp/bootstrap-repo-${REPO#*/}.XXXXXX")"
+trap 'rm -rf "$WORK"' EXIT
+log "Cloning $REPO"
+git clone -q "git@github.com:$REPO.git" "$WORK/repo" 2>/dev/null || die "git clone over SSH failed"
+
+render() {
+  local src="$1" dest="$WORK/repo/$2"
+  if [ -e "$dest" ]; then
+    note "skip $2 (exists)"
+    SKIPPED+=("$2")
+    return 0
+  fi
+  mkdir -p "$(dirname "$dest")"
+  local markers='/^# >>> docker$/,/^# <<< docker$/d'
+  $DOCKER && markers='/^# >>> docker$/d; /^# <<< docker$/d'
+  sed -e "$markers" \
+      -e "s/__IMAGE__/$IMAGE/g" \
+      -e "s/__PYTHON_VERSION__/$PYTHON_VERSION/g" \
+      -e "s/__INITIAL_VERSION__/$INITIAL_VERSION/g" \
+      -e "s/__BUY_ME_A_COFFEE__/$BMC_USER/g" "$TEMPLATES/$src" > "$dest"
+  note "add  $2"
+  ADDED+=("$2")
+  CHANGES+=("- Add \`$2\`.")
+}
+ADDED=() SKIPPED=() CHANGES=()
+render "ci/$LANG_CI.yml" .github/workflows/continuous-integration.yml
+if $DOCKER; then
+  render release/docker.yml .github/workflows/release.yml
+  render docker/docker-build.yml .github/workflows/docker-build.yml
+else
+  render release/plain.yml .github/workflows/release.yml
+fi
+render common/release-please-config.json release-please-config.json
+render common/.release-please-manifest.json .release-please-manifest.json
+render common/renovate.json renovate.json
+[ -z "$BMC_USER" ] || render common/FUNDING.yml .github/FUNDING.yml
+
+# Puts the badge on the line after the first H1, or creates a README with one.
+add_badge() {
+  local readme="$WORK/repo/README.md"
+  local badge="[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-$BMC_USER-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/$BMC_USER)"
+  if [ ! -e "$readme" ]; then
+    printf '# %s\n\n%s\n' "${REPO#*/}" "$badge" > "$readme"
+    note "add  README.md (title and Buy Me a Coffee badge)"
+    CHANGES+=("- Add \`README.md\` with the Buy Me a Coffee badge.")
+  elif grep -q 'buymeacoffee\.com/' "$readme"; then
+    note "skip README.md (has a Buy Me a Coffee link)"
+    return 0
+  else
+    # Keeps CRLF line endings when the README uses them.
+    awk -v badge="$badge" '
+      !done && /^# / { eol = /\r$/ ? "\r" : ""; print; print eol; print badge eol; done = 1; next }
+      { print }
+      END { if (!done) exit 1 }' "$readme" > "$readme.new" \
+      || { awk -v badge="$badge" 'NR == 1 { eol = /\r$/ ? "\r" : ""; print badge eol; print eol } { print }' "$readme" > "$readme.new"; }
+    mv "$readme.new" "$readme"
+    note "edit README.md (Buy Me a Coffee badge)"
+    CHANGES+=("- Add the Buy Me a Coffee badge to \`README.md\`.")
+  fi
+  ADDED+=("README.md")
+}
+[ -z "$BMC_USER" ] || add_badge
+if [ ${#SKIPPED[@]} -gt 0 ]; then warn "kept existing files: ${SKIPPED[*]}"; fi
+
+COMMIT_MSG="ci: add the standard CI, Release Please and repository config"
+push() {
+  git -C "$WORK/repo" push -q "$@" 2>"$WORK/push.log" || { cat "$WORK/push.log" >&2; die "git push failed"; }
+}
+commit_files() {
+  git -C "$WORK/repo" add -- "${ADDED[@]}"
+  git -C "$WORK/repo" commit -q -m "$COMMIT_MSG"
+}
+
+PR_URL="" INITIAL_COMMIT=false
+if [ ${#ADDED[@]} -eq 0 ]; then
+  note "no files to add"
+elif $EMPTY; then
+  log "Initial commit on $DEFAULT_BRANCH"
+  INITIAL_COMMIT=true
+  if $APPLY; then
+    git -C "$WORK/repo" symbolic-ref HEAD "refs/heads/$DEFAULT_BRANCH"
+    commit_files
+    push origin "HEAD:refs/heads/$DEFAULT_BRANCH"
+    EMPTY=false
+  else
+    note "[dry-run] commit '$COMMIT_MSG' and push to $DEFAULT_BRANCH"
+  fi
+  done_ "initial commit on $DEFAULT_BRANCH: ${ADDED[*]}"
+fi
+
+# --- CodeQL --------------------------------------------------------------------
+# Runs before the PR is opened so that CodeQL also analyzes the bootstrap PR.
+log "CodeQL default setup"
+CODEQL_OK=false
+if $EMPTY && ! $INITIAL_COMMIT; then
+  warn "CodeQL needs at least one commit; the ruleset gets no CodeQL gate"
+elif ! $APPLY; then
+  api PATCH "repos/$REPO/code-scanning/default-setup" '{"state":"configured","query_suite":"default"}'
+  note "[dry-run] wait up to $CODEQL_TIMEOUT min for the first CodeQL run"
+  CODEQL_OK=true
+else
+  run_id="" status=""
+  if resp="$(api PATCH "repos/$REPO/code-scanning/default-setup" '{"state":"configured","query_suite":"default"}')"; then
+    run_id="$(jq -r '.run_id // empty' <<<"$resp" 2>/dev/null || true)"
+  else
+    warn "cannot enable CodeQL default setup: $(jq -r '.message // empty' <<<"$resp" 2>/dev/null || echo "$resp")"
+  fi
+  if [ -n "$run_id" ]; then
+    note "waiting up to $CODEQL_TIMEOUT min for run $run_id"
+    deadline=$(( $(date +%s) + CODEQL_TIMEOUT * 60 ))
+    while [ "$(date +%s)" -lt "$deadline" ]; do
+      status="$(gh run view "$run_id" -R "$REPO" --json status,conclusion -q '"\(.status)/\(.conclusion)"' 2>/dev/null || true)"
+      case "$status" in completed/*) break ;; esac
+      sleep 20
+    done
+    note "CodeQL run: ${status:-unknown}"
+    [ "$status" = "completed/success" ] || warn "CodeQL run $run_id ended as '${status:-timeout}'; check https://github.com/$REPO/actions/runs/$run_id"
+  fi
+  langs="$(gh api "repos/$REPO/code-scanning/default-setup" -q '.languages | join(",")' 2>/dev/null)" || langs=""
+  if [ -n "$langs" ] && { [ -z "$run_id" ] || [ "$status" = "completed/success" ]; }; then
+    CODEQL_OK=true
+    done_ "CodeQL default setup: $langs"
+  else
+    warn "CodeQL default setup has no analyzed languages; the ruleset gets no CodeQL gate"
+  fi
+fi
+
+# --- bootstrap PR --------------------------------------------------------------
+if [ ${#ADDED[@]} -gt 0 ] && ! $INITIAL_COMMIT; then
+  log "Bootstrap PR from $BRANCH"
+  PR_BODY="$(printf '%s\n\n## What changes\n%s\n\n## Verification\n- Rendered from the bootstrap-repo templates in szpaczyna/scripts.\n' \
+    "Adds the standard Continuous Integration, Release Please, Renovate and funding configuration." \
+    "$(printf '%s\n' "${CHANGES[@]}")")"
+  if $APPLY; then
+    git -C "$WORK/repo" checkout -q -b "$BRANCH"
+    commit_files
+    push -u origin "$BRANCH"
+    PR_URL="$(gh pr create -R "$REPO" --base "$DEFAULT_BRANCH" --head "$BRANCH" --title "$COMMIT_MSG" --body "$PR_BODY")"
+    done_ "bootstrap PR: $PR_URL"
+  else
+    note "[dry-run] push $BRANCH and open PR '$COMMIT_MSG' with: ${ADDED[*]}"
+  fi
+fi
+
+# --- ruleset -------------------------------------------------------------------
+log "Ruleset protect-main"
+RULES="$(jq -n --argjson gate "$CODEQL_OK" '[
+  {type: "deletion"},
+  {type: "non_fast_forward"},
+  {type: "required_signatures"},
+  {type: "pull_request", parameters: {
+    required_approving_review_count: 0, dismiss_stale_reviews_on_push: false,
+    require_code_owner_review: false, require_last_push_approval: false,
+    required_review_thread_resolution: false, allowed_merge_methods: ["squash", "rebase"]}}
+] + (if $gate then [
+  {type: "code_scanning", parameters: {code_scanning_tools: [
+    {tool: "CodeQL", security_alerts_threshold: "high_or_higher", alerts_threshold: "errors"}]}},
+  {type: "code_quality", parameters: {severity: "errors"}}
+] else [] end)')"
+existing_id=""
+if ! rulesets="$(gh api "repos/$REPO/rulesets" 2>/dev/null)"; then
+  warn "rulesets are not available for $REPO: $(jq -r '.message // "unknown error"' <<<"$rulesets" 2>/dev/null || echo "unknown error")"
+else
+  existing_id="$(jq -r '.[] | select(.name == "protect-main") | .id' <<<"$rulesets")"
+  if [ -n "$existing_id" ]; then
+    # Keep rules this script does not manage.
+    current="$(gh api "repos/$REPO/rulesets/$existing_id")"
+    body="$(jq --argjson ours "$RULES" '{name, target, enforcement, conditions, bypass_actors,
+      rules: ([.rules[] | select(.type as $t | ($ours | map(.type) | index($t)) | not)] + $ours)}' <<<"$current")"
+    method=PUT path="repos/$REPO/rulesets/$existing_id"
+  else
+    body="$(jq -n --argjson rules "$RULES" '{
+      name: "protect-main", target: "branch", enforcement: "active",
+      conditions: {ref_name: {include: ["~DEFAULT_BRANCH"], exclude: []}},
+      bypass_actors: [{actor_id: 5, actor_type: "RepositoryRole", bypass_mode: "always"}],
+      rules: $rules}')"
+    method=POST path="repos/$REPO/rulesets"
+  fi
+  if resp="$(api "$method" "$path" "$body")"; then
+    done_ "ruleset protect-main: $(jq -r 'map(.type) | join(", ")' <<<"$RULES")"
+  else
+    warn "cannot write ruleset protect-main: $(jq -r '.message // empty' <<<"$resp" 2>/dev/null || echo "$resp")"
+  fi
+fi
+
+# --- summary -------------------------------------------------------------------
+echo
+$APPLY && echo "Done for $REPO:" || echo "Dry run for $REPO (nothing changed, rerun with --apply):"
+for line in "${DONE[@]}"; do echo "  - $line"; done
+if [ ${#WARN[@]} -gt 0 ]; then
+  echo "Warnings:"
+  for line in "${WARN[@]}"; do echo "  - $line"; done
+fi
+echo "Next steps:"
+echo "  - Add the repository to the Mend Renovate app: https://github.com/apps/renovate/installations/new"
+echo "  - Write an AGENTS.md that follows the rpi-k3s convention."
+$DOCKER && echo "  - Set the Docker Hub secrets: gh secret set DOCKERHUB_USERNAME -R $REPO; gh secret set DOCKERHUB_TOKEN -R $REPO"
+[ -n "$PR_URL" ] && echo "  - Review and merge the bootstrap PR: $PR_URL"
+$CODEQL_OK || echo "  - Fix the CodeQL setup, then rerun this script to add the CodeQL gate to protect-main."
+exit 0
