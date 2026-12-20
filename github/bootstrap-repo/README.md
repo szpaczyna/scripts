@@ -29,14 +29,14 @@ Without `--apply` the script reads the repository, renders the files, and prints
 | Settings | Issues on, squash and rebase merge only, squash title from the PR title, branch deletion after merge, update-branch button, sign-off for web commits, read-only `GITHUB_TOKEN` that may open PRs (Release Please needs it) |
 | Security | Secret scanning with push protection, Dependabot alerts and security updates, private vulnerability reporting |
 | Labels | `major`, `minor`, `patch`, `dependencies` (override colors with `--label-color patch=5fd089`) |
-| Funding | `.github/FUNDING.yml` with `buy_me_a_coffee: shpaq` and the Sponsor button (`--buy-me-a-coffee USER` or `--no-funding`) |
+| Funding | `.github/FUNDING.yml` with `buy_me_a_coffee: shpaq`, the Sponsor button, and a Buy Me a Coffee badge under the first `#` heading of `README.md` (`--buy-me-a-coffee USER` or `--no-funding`) |
 | CodeQL | Default setup with the detected languages and the default query suite |
 | Ruleset `protect-main` | No deletion, no force push, signed commits, PRs merged by squash or rebase, admin bypass; CodeQL and code quality gates when the first CodeQL run succeeds |
 | Files | `.github/workflows/continuous-integration.yml`, `.github/workflows/release.yml`, `release-please-config.json`, `.release-please-manifest.json`, `renovate.json`, `.github/FUNDING.yml`; with `--docker` also `.github/workflows/docker-build.yml` |
 
 Order matters. The script enables CodeQL and waits for its first run before it opens the bootstrap PR, so the PR gets a CodeQL analysis. The ruleset comes last, so an initial commit on an empty repository is not blocked.
 
-Existing files are kept, and the summary lists them. An existing `protect-main` ruleset keeps the rules this script does not manage. A rerun is safe.
+Existing files are kept, and the summary lists them. The badge goes into an existing `README.md` that has no `buymeacoffee.com` link yet, with its line endings kept; a repository without a README gets one with a title and the badge. An existing `protect-main` ruleset keeps the rules this script does not manage. A rerun is safe.
 
 Private repositories on the GitHub Free plan have no secret scanning, private vulnerability reporting, CodeQL, or rulesets. The script reports these as warnings and applies the rest.
 

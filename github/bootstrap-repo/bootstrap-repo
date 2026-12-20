@@ -189,8 +189,9 @@ render() {
       -e "s/__BUY_ME_A_COFFEE__/$BMC_USER/g" "$TEMPLATES/$src" > "$dest"
   note "add  $2"
   ADDED+=("$2")
+  CHANGES+=("- Add \`$2\`.")
 }
-ADDED=() SKIPPED=()
+ADDED=() SKIPPED=() CHANGES=()
 render "ci/$LANG_CI.yml" .github/workflows/continuous-integration.yml
 if $DOCKER; then
   render release/docker.yml .github/workflows/release.yml
@@ -202,6 +203,32 @@ render common/release-please-config.json release-please-config.json
 render common/.release-please-manifest.json .release-please-manifest.json
 render common/renovate.json renovate.json
 [ -z "$BMC_USER" ] || render common/FUNDING.yml .github/FUNDING.yml
+
+# Puts the badge on the line after the first H1, or creates a README with one.
+add_badge() {
+  local readme="$WORK/repo/README.md"
+  local badge="[![Buy Me a Coffee](https://img.shields.io/badge/Buy%20Me%20a%20Coffee-$BMC_USER-FFDD00?logo=buymeacoffee&logoColor=black)](https://buymeacoffee.com/$BMC_USER)"
+  if [ ! -e "$readme" ]; then
+    printf '# %s\n\n%s\n' "${REPO#*/}" "$badge" > "$readme"
+    note "add  README.md (title and Buy Me a Coffee badge)"
+    CHANGES+=("- Add \`README.md\` with the Buy Me a Coffee badge.")
+  elif grep -q 'buymeacoffee\.com/' "$readme"; then
+    note "skip README.md (has a Buy Me a Coffee link)"
+    return 0
+  else
+    # Keeps CRLF line endings when the README uses them.
+    awk -v badge="$badge" '
+      !done && /^# / { eol = /\r$/ ? "\r" : ""; print; print eol; print badge eol; done = 1; next }
+      { print }
+      END { if (!done) exit 1 }' "$readme" > "$readme.new" \
+      || { awk -v badge="$badge" 'NR == 1 { eol = /\r$/ ? "\r" : ""; print badge eol; print eol } { print }' "$readme" > "$readme.new"; }
+    mv "$readme.new" "$readme"
+    note "edit README.md (Buy Me a Coffee badge)"
+    CHANGES+=("- Add the Buy Me a Coffee badge to \`README.md\`.")
+  fi
+  ADDED+=("README.md")
+}
+[ -z "$BMC_USER" ] || add_badge
 if [ ${#SKIPPED[@]} -gt 0 ]; then warn "kept existing files: ${SKIPPED[*]}"; fi
 
 COMMIT_MSG="ci: add the standard CI, Release Please and repository config"
@@ -270,10 +297,9 @@ fi
 # --- bootstrap PR --------------------------------------------------------------
 if [ ${#ADDED[@]} -gt 0 ] && ! $INITIAL_COMMIT; then
   log "Bootstrap PR from $BRANCH"
-  # shellcheck disable=SC2016 # backticks are Markdown
   PR_BODY="$(printf '%s\n\n## What changes\n%s\n\n## Verification\n- Rendered from the bootstrap-repo templates in szpaczyna/scripts.\n' \
     "Adds the standard Continuous Integration, Release Please, Renovate and funding configuration." \
-    "$(printf -- '- Add `%s`.\n' "${ADDED[@]}")")"
+    "$(printf '%s\n' "${CHANGES[@]}")")"
   if $APPLY; then
     git -C "$WORK/repo" checkout -q -b "$BRANCH"
     commit_files
