@@ -50,7 +50,7 @@ An empty repository needs `--allow-initial-commit`: the files then go straight t
 | `python` | installs `requirements.txt`, `requirements-dev.txt` or `pyproject.toml`, then `pytest` | caches, `.venv/`, build output, `.env`, `.DS_Store` |
 | `none` | no test job | `.DS_Store` |
 
-Every template has a lint job with yamllint for every YAML file in the repository except `vendor/`, plus hadolint with `--docker`. Release Please starts at `--initial-version` (default `0.1.0`). The release workflow runs Release Please on push to `main`, then calls the CI workflow when a release is created. With `--docker` it then pushes `IMAGE:VERSION` and `IMAGE:latest` to Docker Hub and GHCR and sets the `build-by`, `org.opencontainers.image.version` and `org.opencontainers.image.source` labels.
+Every template has a lint job with yamllint for every YAML file in the repository except `vendor/`, plus hadolint with `--docker`. Release Please starts at `--initial-version` (default `0.1.0`). The release workflow runs Release Please on push to `main`, then calls the CI workflow when a release is created. With `--docker` it then pushes `IMAGE:vX.Y.Z` (the release tag) and `IMAGE:latest` to Docker Hub and GHCR and sets the `build-by`, `org.opencontainers.image.version` and `org.opencontainers.image.source` labels.
 
 ## Not covered
 
