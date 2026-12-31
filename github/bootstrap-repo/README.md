@@ -32,7 +32,7 @@ Without `--apply` the script reads the repository, renders the files, and prints
 | Funding | `.github/FUNDING.yml` with `buy_me_a_coffee: shpaq`, the Sponsor button, and a Buy Me a Coffee badge under the first `#` heading of `README.md` (`--buy-me-a-coffee USER` or `--no-funding`) |
 | CodeQL | Default setup with the detected languages and the default query suite |
 | Ruleset `protect-main` | No deletion, no force push, signed commits, PRs merged by squash or rebase, admin bypass; CodeQL and code quality gates when the first CodeQL run succeeds |
-| Files | `.github/workflows/continuous-integration.yml`, `.github/workflows/release.yml`, `release-please-config.json`, `.release-please-manifest.json`, `renovate.json`, `.github/FUNDING.yml`; with `--docker` also `.github/workflows/docker-build.yml` |
+| Files | `.github/workflows/continuous-integration.yml`, `.github/workflows/release.yml`, `release-please-config.json`, `.release-please-manifest.json`, `renovate.json`, `.gitignore`, `.github/FUNDING.yml`; with `--docker` also `.github/workflows/docker-build.yml` |
 
 Order matters. The script enables CodeQL and waits for its first run before it opens the bootstrap PR, so the PR gets a CodeQL analysis. The ruleset comes last, so an initial commit on an empty repository is not blocked.
 
@@ -44,13 +44,13 @@ An empty repository needs `--allow-initial-commit`: the files then go straight t
 
 ## Templates
 
-| `--lang` | Test job |
-| --- | --- |
-| `go` | `go mod tidy` drift check, `gofmt`, `go vet`, `go test -race`, `go build` |
-| `python` | installs `requirements.txt`, `requirements-dev.txt` or `pyproject.toml`, then `pytest` |
-| `none` | no test job |
+| `--lang` | Test job | `.gitignore` |
+| --- | --- | --- |
+| `go` | `go mod tidy` drift check, `gofmt`, `go vet`, `go test -race`, `go build` | GitHub Go template and `.DS_Store` |
+| `python` | installs `requirements.txt`, `requirements-dev.txt` or `pyproject.toml`, then `pytest` | caches, `.venv/`, build output, `.env`, `.DS_Store` |
+| `none` | no test job | `.DS_Store` |
 
-Every template has a lint job with yamllint for `.github/workflows`, plus hadolint with `--docker`. Release Please starts at `--initial-version` (default `0.1.0`). The release workflow runs Release Please on push to `main`, then calls the CI workflow when a release is created. With `--docker` it then pushes `IMAGE:VERSION` and `IMAGE:latest` to Docker Hub and GHCR.
+Every template has a lint job with yamllint for every YAML file in the repository except `vendor/`, plus hadolint with `--docker`. Release Please starts at `--initial-version` (default `0.1.0`). The release workflow runs Release Please on push to `main`, then calls the CI workflow when a release is created. With `--docker` it then pushes `IMAGE:VERSION` and `IMAGE:latest` to Docker Hub and GHCR and sets the `build-by`, `org.opencontainers.image.version` and `org.opencontainers.image.source` labels.
 
 ## Not covered
 

@@ -88,7 +88,9 @@ jobs:
             ghcr.io/${{ github.repository_owner }}/__IMAGE__:${{ steps.ver.outputs.VERSION }}
             ghcr.io/${{ github.repository_owner }}/__IMAGE__:latest
           labels: |
+            build-by=shpaq
             org.opencontainers.image.version=${{ steps.ver.outputs.VERSION }}
+            org.opencontainers.image.source=${{ github.server_url }}/${{ github.repository }}
 
       - name: Update GitHub release with image link
         env:
