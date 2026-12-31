@@ -202,6 +202,7 @@ fi
 render common/release-please-config.json release-please-config.json
 render common/.release-please-manifest.json .release-please-manifest.json
 render common/renovate.json renovate.json
+render "gitignore/$LANG_CI.gitignore" .gitignore
 [ -z "$BMC_USER" ] || render common/FUNDING.yml .github/FUNDING.yml
 
 # Puts the badge on the line after the first H1, or creates a README with one.
